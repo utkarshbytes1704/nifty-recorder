@@ -1,0 +1,9 @@
+# Runtime files on the Actions runner: never commit
+upstox_token.txt
+hf_backup.txt
+recordings/
+*.parquet
+*.csv.gz
+__pycache__/
+*.py[cod]
+.DS_Store

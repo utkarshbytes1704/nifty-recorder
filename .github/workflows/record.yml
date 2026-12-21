@@ -1,0 +1,77 @@
+# NIFTY desk backup recorder. Lives at .github/workflows/record.yml in the GitHub repo.
+# Weekdays: records the Upstox feed 09:00-15:40 IST in two parts (GitHub stops a job at 6 hours),
+# hands over at 12:30 IST (about a minute's gap), then compacts the day and uploads it to Hugging Face.
+name: record
+on:
+  schedule:
+    - cron: "17 2 * * 1-5"      # 07:47 IST. GitHub often starts scheduled runs late; this leaves over an hour spare.
+  workflow_dispatch:             # "Run workflow" button, for testing
+permissions:
+  contents: write                # only for the keep-alive commit below
+concurrency:
+  group: record
+  cancel-in-progress: false
+jobs:
+  morning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Record until 12:30 IST
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+        run: |
+          printf '%s' "$UPSTOX_TOKEN" > upstox_token.txt
+          python cloud_run.py --until 12:30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: morning
+          path: recordings/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  afternoon:
+    needs: morning
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: morning
+          path: recordings/
+      - name: Record until 15:41 IST
+        env:
+          UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+        run: |
+          printf '%s' "$UPSTOX_TOKEN" > upstox_token.txt
+          python cloud_run.py --until 15:41
+      - name: Compact and upload to Hugging Face
+        if: always()
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: ${{ secrets.HF_REPO }}
+        run: python cloud_finish.py
+      - name: Keep the schedule alive
+        # GitHub switches off scheduled workflows in repos with no commits for 60 days.
+        if: always()
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 2592000 ]; then
+            date -u > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive && git commit -m "keep schedule alive" && git push
+          fi
