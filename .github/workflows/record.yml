@@ -1,10 +1,16 @@
 # NIFTY desk backup recorder. Lives at .github/workflows/record.yml in the GitHub repo.
 # Weekdays: records the Upstox feed 09:00-15:40 IST in two parts (GitHub stops a job at 6 hours),
-# hands over at 12:30 IST (about a minute's gap), then compacts the day and uploads it to Hugging Face.
+# hands over at 12:30 IST, or earlier if the run began before about 06:50 (about a minute's gap), then compacts the day and uploads it to Hugging Face.
 name: record
 on:
   schedule:
-    - cron: "17 2 * * 1-5"      # 07:47 IST. GitHub often starts scheduled runs late; this leaves over an hour spare.
+    # GitHub can start scheduled runs hours late (22 Dec 2026: 07:47 IST started at 14:27), so ask several times.
+    # Only one run records at a time (see concurrency); a leftover run after the session finds nothing to do.
+    # Not before 04:25 IST: each job records for at most 5 h 40 min, and the two together must reach 15:41.
+    - cron: "17 23 * * 0-4"     # 04:47 IST (Sun-Thu 23:17 UTC = Mon-Fri in India)
+    - cron: "17 0 * * 1-5"      # 05:47 IST
+    - cron: "17 1 * * 1-5"      # 06:47 IST
+    - cron: "17 2 * * 1-5"      # 07:47 IST
   workflow_dispatch:             # "Run workflow" button, for testing
 permissions:
   contents: write                # only for the keep-alive commit below
