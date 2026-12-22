@@ -3,11 +3,12 @@
 recordings/YYYY-MM-DD/wide_HH.csv.gz  -> wide.parquet     every tick kept (sorted, zstd); ~80 MB/day
 recordings/YYYY-MM-DD/deep_HH.csv.gz  -> deep_5s.parquet  30-level book, last snapshot per instrument
                                                           per 5 seconds; ~17 MB/day
+recordings/YYYY-MM-DD/other_HH.csv.gz -> other.parquet    SENSEX and BANKNIFTY, every tick kept; ~100 MB/day
 Ticks and top-5 depth for the deep instruments are already in wide (they are a subset).
 
 Raw .csv.gz files are kept for the KEEP_RAW most recent recording days, then deleted, but only for days
 whose parquet files were written and re-read with matching row counts (see compacted.json).
-Target: ~100 MB/day, ~2 GB/month.
+Target: ~300 MB/day with the other indexes, ~6 GB/month.
 """
 from __future__ import annotations
 
@@ -70,32 +71,33 @@ def day_done(d: Path) -> bool:
         return True
 
 
+def ticks(d: Path, name: str) -> int:
+    """<name>_HH.csv.gz -> <name>.parquet: every tick, hour by hour so memory stays small. Returns the rows written."""
+    tmp, writer, n_in = d / f"{name}.parquet.tmp", None, 0
+    for f in sorted(d.glob(f"{name}_*.csv.gz")):
+        df = read_gz(f)
+        if df.empty:
+            continue
+        df = df.sort_values(["key", "exch_ts"], kind="stable").reset_index(drop=True)
+        t = pa.Table.from_pandas(df, preserve_index=False)
+        if writer is None:
+            schema = t.schema
+            writer = pq.ParquetWriter(tmp, schema, compression="zstd", compression_level=19)
+        writer.write_table(t.cast(schema))
+        n_in += len(df)
+    if writer is not None:
+        writer.close()
+        n_out = pq.ParquetFile(tmp).metadata.num_rows
+        if n_out != n_in:
+            raise RuntimeError(f"{d.name} {name}: wrote {n_out} rows, expected {n_in}")
+        tmp.replace(d / f"{name}.parquet")
+    return n_in
+
+
 def compact(d: Path) -> dict:
     out = {"day": d.name, "at": datetime.now(IST).strftime("%Y-%m-%d %H:%M")}
-    # wide: every tick, hour by hour so memory stays small
-    wide = sorted(d.glob("wide_*.csv.gz"))
-    n_in = 0
-    if wide:
-        tmp = d / "wide.parquet.tmp"
-        writer = None
-        for f in wide:
-            df = read_gz(f)
-            if df.empty:
-                continue
-            df = df.sort_values(["key", "exch_ts"], kind="stable").reset_index(drop=True)
-            t = pa.Table.from_pandas(df, preserve_index=False)
-            if writer is None:
-                schema = t.schema
-                writer = pq.ParquetWriter(tmp, schema, compression="zstd", compression_level=19)
-            writer.write_table(t.cast(schema))
-            n_in += len(df)
-        if writer is not None:
-            writer.close()
-            n_out = pq.ParquetFile(tmp).metadata.num_rows
-            if n_out != n_in:
-                raise RuntimeError(f"{d.name} wide: wrote {n_out} rows, expected {n_in}")
-            tmp.replace(d / "wide.parquet")
-        out["wide_rows"] = n_in
+    if any(d.glob("wide_*.csv.gz")):
+        out["wide_rows"] = ticks(d, "wide")
     # deep: 30-level book, last snapshot per instrument per DEEP_SEC seconds
     parts = []
     deep_in = 0
@@ -115,6 +117,13 @@ def compact(d: Path) -> dict:
             raise RuntimeError(f"{d.name} deep: row count mismatch")
         tmp.replace(d / "deep_5s.parquet")
         out.update(deep_rows_raw=deep_in, deep_rows_kept=len(dd))
+    # the other indexes come last and can't spoil NIFTY's files
+    if any(d.glob("other_*.csv.gz")):
+        try:
+            out["other_rows"] = ticks(d, "other")
+        except Exception as e:
+            out["other_error"] = str(e)[:300]
+            print(f"{d.name}: SENSEX and BANKNIFTY not compacted: {e}", file=sys.stderr)
     raw = sum(f.stat().st_size for f in d.glob("*.csv.gz"))
     new = sum(f.stat().st_size for f in d.glob("*.parquet"))
     out.update(raw_mb=round(raw / 1e6, 1), compact_mb=round(new / 1e6, 1))
@@ -139,7 +148,7 @@ def main():
     # delete raw files beyond the newest KEEP_RAW compacted days
     done = [d for d in days if (d / "compacted.json").exists()]
     for d in done[:max(0, len(done) - KEEP_RAW)]:
-        raw = list(d.glob("*.csv.gz"))
+        raw = [f for f in d.glob("*.csv.gz") if not f.name.startswith("other_") or (d / "other.parquet").exists()]
         if raw and (d / "wide.parquet").exists():
             mb = sum(f.stat().st_size for f in raw) / 1e6
             for f in raw:

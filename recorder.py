@@ -2,10 +2,13 @@
 """
 recorder.py — Records the live Upstox market feed (trades + order book) during market hours.
 
-Two WebSocket connections (Upstox Plus allows 5):
+Three WebSocket connections (Upstox Plus allows 5):
   wide  mode "full" (5-level book): NIFTY, India VIX, 2 NIFTY futures, the heaviest NIFTY
         stocks, and options for 3 expiries x ATM +-15 strikes
   deep  mode "full_d30" (30-level book, max 50 instruments): front-expiry options, ATM +-12 strikes
+  other mode "full": SENSEX and BANKNIFTY, their options for the 2 nearest expiries x ATM +-15 strikes, and the BANKNIFTY
+        future (SENSEX futures hardly trade). Kept apart from NIFTY on purpose: own files (other_<HH>.csv.gz), own key map
+        (instruments_other.json), and any failure here leaves the first two connections alone
 
 Every message is written to recordings/YYYY-MM-DD/<conn>_<HH>.csv.gz, one row per instrument
 update: exchange time, receive time, last trade (price/qty/time), cumulative volume, OI, IV,
@@ -45,6 +48,8 @@ WS_URL = "wss://api.upstox.com/v3/feed/market-data-feed"
 START, STOP = (9, 0), (15, 46)          # options trade until 15:45 since 7 Dec 2026
 WIDE_STRIKES, DEEP_STRIKES = 15, 12
 RECENTER_PCT = 1.5
+OTHERS = {"SENSEX": "BSE_INDEX|SENSEX", "BANKNIFTY": "NSE_INDEX|Nifty Bank"}
+OTHER_EXPIRIES = 2
 
 log = logging.getLogger("recorder")
 websocket.setdefaulttimeout(30)          # a connect or read that hangs (dead Wi-Fi, DNS) fails in 30 s instead of never
@@ -119,6 +124,97 @@ def build_universe(api: ux.Upstox) -> tuple[list[str], list[str], dict, float]:
     except Exception as e:                                     # instrument file optional
         log.warning("instrument master unavailable: %s", e)
     return list(dict.fromkeys(wide)), deep[:50], meta, float(spot or 0)
+
+
+def build_others(api: ux.Upstox) -> tuple[list[str], dict, dict]:
+    """Keys, key map and spot of each other index. An index that can't be read is left out, not fatal."""
+    keys, meta, spots = [], {}, {}
+    for sym, index in OTHERS.items():
+        try:
+            got, m = [index], {index: {"type": "index", "symbol": sym}}
+            exps = [e for e in api.expiries(index) if e >= date.today().isoformat()][:OTHER_EXPIRIES]
+            for e in exps:
+                chain = api.option_chain(e, index)
+                if not chain:
+                    continue
+                spots.setdefault(sym, float(chain[0].get("underlying_spot_price") or 0))
+                strikes = sorted({row["strike_price"] for row in chain})
+                j = strikes.index(min(strikes, key=lambda k: abs(k - spots[sym])))
+                near = set(strikes[max(j - WIDE_STRIKES, 0):j + WIDE_STRIKES + 1])
+                for row in chain:
+                    for side, typ in (("call_options", "CE"), ("put_options", "PE")):
+                        key = (row.get(side) or {}).get("instrument_key")
+                        if key and row["strike_price"] in near:
+                            m[key] = {"type": "option", "index": sym, "expiry": e, "strike": row["strike_price"], "option_type": typ}
+                            got.append(key)
+            if len(got) > 1:
+                keys += got
+                meta.update(m)
+        except Exception as e:
+            log.warning("%s left out for now: %s", sym, str(e)[:200])
+    try:
+        fut = sorted((r["expiry"], r) for r in ux.instrument_master() if r.get("segment") == "NSE_FO" and r.get("instrument_type") == "FUT" and r.get("underlying_symbol") == "BANKNIFTY"
+                     and isinstance(r.get("expiry"), (int, float)) and datetime.fromtimestamp(r["expiry"] / 1000, IST).date() >= date.today())
+        if fut and "BANKNIFTY" in spots:
+            r = fut[0][1]
+            keys.append(r["instrument_key"])
+            meta[r["instrument_key"]] = {"type": "future", "index": "BANKNIFTY", "expiry": datetime.fromtimestamp(r["expiry"] / 1000, IST).date().isoformat(), "symbol": r.get("trading_symbol"), "lot": r.get("lot_size")}
+    except Exception as e:
+        log.warning("BANKNIFTY future left out: %s", str(e)[:200])
+    return list(dict.fromkeys(keys)), meta, spots
+
+
+class Others:
+    """The SENSEX and BANKNIFTY connection. Everything that calls Upstox over HTTP runs in its own thread, so it can never
+    delay NIFTY's loop."""
+
+    def __init__(self, api, day: Path):
+        self.api, self.day, self.w = api, day, Writer("other")
+        self.conn, self.centre, self.thread, self.last, self.box = None, {}, None, 0.0, {}
+
+    def _look(self, box):
+        try:
+            box["result"] = build_others(self.api)
+        except Exception as e:
+            box["error"] = str(e)[:300]
+        box["done"] = True
+
+    def _map(self, meta):
+        p = self.day / "instruments_other.json"
+        old = json.loads(p.read_text()) if p.exists() else {}
+        p.write_text(json.dumps({**old, **meta}))
+
+    def step(self):
+        """Called every few seconds from the main loop; never raises."""
+        try:
+            self.w.flush()
+            if self.box.get("done"):
+                keys, meta, spots = self.box.get("result") or ([], {}, {})
+                if self.box.get("error"):
+                    log.warning("other indexes: %s", self.box["error"])
+                self.box = {}
+                moved = [s for s, v in spots.items() if v and (not self.centre.get(s) or abs(v / self.centre[s] - 1) * 100 > RECENTER_PCT)]
+                if keys and self.conn is None:
+                    self._map(meta)
+                    self.conn = Conn("other", "full", keys, self.w, {})
+                    self.conn.day = self.day
+                    self.conn.start()
+                    self.centre = spots
+                    log.info("other indexes: %d instruments (%s)", len(keys), ", ".join(spots))
+                elif keys and moved and self.conn.connected:
+                    self._map(meta)
+                    self.conn.resubscribe(keys)
+                    self.centre.update({s: spots[s] for s in moved})
+                    log.info("other indexes: re-centred %s", ", ".join(moved))
+            if time.time() - self.last > 300 and (self.thread is None or not self.thread.is_alive()):
+                self.last, self.box = time.time(), {}
+                self.thread = threading.Thread(target=self._look, args=(self.box,), daemon=True)
+                self.thread.start()
+        except Exception as e:
+            log.warning("other indexes: %s", str(e)[:300])
+
+    def conns(self) -> list:
+        return [self.conn] if self.conn else []
 
 
 # --------------------------------------------------------------------------- #
@@ -336,6 +432,8 @@ def run(force=False):
         for c in conns:
             c.day = day
             c.start()
+        others = Others(api, day)
+        base = conns                           # NIFTY's two connections; conns below also holds the other indexes' one
         centre, last_check = spot, time.time()
         recentre, rc_box = None, {}            # the re-centre check runs in its own thread: it calls Upstox over HTTP
         power, loop_t = power_source(), time.time()
@@ -347,6 +445,8 @@ def run(force=False):
             stop.wait(5)
             for w in writers.values():
                 w.flush()
+            others.step()
+            conns = base + others.conns()
             now = datetime.now(IST)
             if time.time() - loop_t > 60:      # this loop itself was frozen: the Mac slept (nothing else stops it now)
                 for c in conns:
@@ -384,13 +484,13 @@ def run(force=False):
                     log.warning("re-centre check failed: %s", rc_box["error"])
                 else:
                     w2, d2, m2, s2 = rc_box["result"]
-                    if centre and abs(s2 / centre - 1) * 100 > RECENTER_PCT and conns[0].connected:
-                        conns[0].resubscribe(w2)
+                    if centre and abs(s2 / centre - 1) * 100 > RECENTER_PCT and base[0].connected:
+                        base[0].resubscribe(w2)
                         (day / "instruments.json").write_text(json.dumps({**json.loads((day / "instruments.json").read_text()), **m2}))
                         centre = s2
                         log.info("re-centred around %.1f", s2)
                 rc_box = {}
-            if time.time() - last_check > 300 and (recentre is None or not recentre.is_alive()) and all(c.connected for c in conns):
+            if time.time() - last_check > 300 and (recentre is None or not recentre.is_alive()) and all(c.connected for c in base):
                 last_check = time.time()
                 rc_box = {}
 
@@ -411,7 +511,7 @@ def run(force=False):
                     power = pw
         for c in conns:
             c.stop()
-        for w in writers.values():
+        for w in (*writers.values(), others.w):
             w.flush()
         write_status("session ended", conns, {})
         if force:
