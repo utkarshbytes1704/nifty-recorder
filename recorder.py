@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent
 REC = ROOT / "recordings"
 STATUS = REC / "status.json"
 WS_URL = "wss://api.upstox.com/v3/feed/market-data-feed"
-START, STOP = (9, 0), (15, 40)
+START, STOP = (9, 0), (15, 46)          # options trade until 15:45 since 7 Dec 2026
 WIDE_STRIKES, DEEP_STRIKES = 15, 12
 RECENTER_PCT = 1.5
 
@@ -315,7 +315,7 @@ def run(force=False):
             continue
         now = datetime.now(IST)
         if not (force or in_hours(now)):
-            write_status("waiting for market hours (09:00-15:40 IST, Mon-Fri, NSE holidays skipped)", [], {})
+            write_status("waiting for market hours (09:00-15:46 IST, Mon-Fri, NSE holidays skipped)", [], {})
             stop.wait(60)
             continue
         try:
